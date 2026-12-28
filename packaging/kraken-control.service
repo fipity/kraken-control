@@ -1,0 +1,35 @@
+[Unit]
+Description=Kraken Control: fan curves and Kraken LCD
+After=systemd-modules-load.service
+StartLimitIntervalSec=0
+
+[Service]
+Type=notify
+ExecStart=/usr/sbin/kraken-controld
+# Runs after a clean stop, a crash or a hang: gives fans back to the BIOS and the Kraken's own curve.
+ExecStopPost=/usr/sbin/kraken-controld --restore
+Restart=always
+RestartSec=2
+WatchdogSec=30
+TimeoutStopSec=20
+Group=plugdev
+RuntimeDirectory=kraken-control
+RuntimeDirectoryMode=0750
+StateDirectory=kraken-control
+StateDirectoryMode=0750
+# Only fan controls, the Kraken's USB devices and its own two folders are reachable.
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_NETLINK
+IPAddressDeny=any
+DevicePolicy=closed
+DeviceAllow=char-hidraw rw
+DeviceAllow=char-usb_device rw
+
+[Install]
+WantedBy=multi-user.target

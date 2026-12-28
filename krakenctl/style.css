@@ -1,0 +1,24 @@
+:root { --accent-bg-color: #7a35f0; --accent-color: #a877ff; }
+window, .content { background: #131315; color: #ececf0; }
+headerbar { background: #000; color: #fff; box-shadow: none; }
+.brand { font-weight: 800; letter-spacing: 1px; font-size: 15px; }
+.sidebar { background: #0d0d0f; border-right: 1px solid #242428; }
+.sidebar row { padding: 14px 12px; color: #85858f; border-radius: 0; border-left: 3px solid transparent; }
+.sidebar row:hover { background: #17171a; }
+.sidebar row:selected { background: #17171a; color: #fff; font-weight: 700; border-left-color: #8c45ff; }
+.panel { background: #1b1b1e; border: 1px solid #303036; border-radius: 4px; }
+.panel-head { background: #2b2b30; padding: 14px 18px; border-radius: 3px 3px 0 0; }
+.panel-title { font-size: 17px; font-weight: 600; }
+.big { font-size: 42px; font-weight: 800; }
+.dim { color: #9a9aa5; }
+.section { font-weight: 700; }
+.pinklink { color: #df6fd9; font-weight: 700; background: none; box-shadow: none; }
+.fanrow { padding: 10px 14px; }
+.fanlist { background: transparent; }
+.fanlist row { border-radius: 4px; }
+.fanlist row:selected { background: #2b2b30; }
+.warn { background: #4a2a08; color: #ffd9a8; padding: 10px 16px; }
+.danger { background: #7a1020; color: #fff; }
+.pinkbar progress { background: #d400b8; }
+.purplebar progress { background: #6a00e0; }
+progressbar trough, progressbar progress { min-height: 8px; border-radius: 4px; }

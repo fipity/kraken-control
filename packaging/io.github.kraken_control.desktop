@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Kraken Control
+Comment=Fan curves, temperatures and Kraken LCD
+Exec=kraken-control
+Icon=io.github.kraken_control
+Categories=Settings;HardwareSettings;
+Keywords=fan;cooling;temperature;kraken;lcd;
