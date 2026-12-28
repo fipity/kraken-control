@@ -1,18 +1,18 @@
-"""Drives the real window against the service with pretend hardware and saves screenshots."""
+"""Run inside dbus-run-session. Drives the real window against the service with pretend hardware and saves screenshots."""
 import json, os, signal, subprocess, sys, tempfile, time
 from tests import fakehw
 
-out, part = sys.argv[1:3]  # part: "fans" or "screens"; they can run at the same time
+out, part = sys.argv[1:3]  # part: "fans", "screens" or "tray"; they can run at the same time
 tmp = tempfile.TemporaryDirectory()
 root = fakehw.make(os.path.join(tmp.name, "hw"))
-os.environ.update(KRAKEN_SYSFS=root, KRAKEN_STATE=tmp.name, KRAKEN_SOCKET=os.path.join(tmp.name, "s"))
+os.environ.update(KRAKEN_SYSFS=root, KRAKEN_STATE=tmp.name, XDG_CONFIG_HOME=tmp.name, KRAKEN_SOCKET=os.path.join(tmp.name, "s"))
 service = subprocess.Popen([sys.executable, "-m", "tests.fakeservice"])
 for _ in range(60):
     if os.path.exists(os.environ["KRAKEN_SOCKET"]):
         break
     time.sleep(0.05)
 from krakenctl import app as A, config as C
-from gi.repository import GLib, Gtk
+from gi.repository import Gio, GLib, Gtk
 A.APP_ID += f".uitest.p{os.getpid()}"
 errors = ["did not finish"]
 sys.excepthook = lambda *a: (errors.append(a[1]), sys.__excepthook__(*a))
@@ -104,8 +104,70 @@ def screens(w):
     yield from shot(w, "offline")
 
 
+def fake_desktop_tray(registered):
+    bus = Gio.bus_get_sync(Gio.BusType.SESSION)
+    xml = """<node><interface name="org.kde.StatusNotifierWatcher"><method name="RegisterStatusNotifierItem">
+    <arg type="s" direction="in"/></method></interface></node>"""
+
+    def call(_b, _s, _p, _i, _m, args, invocation):
+        registered.append(args.unpack()[0])
+        invocation.return_value(None)
+    bus.register_object("/StatusNotifierWatcher", Gio.DBusNodeInfo.new_for_xml(xml).interfaces[0], call, None, None)
+    Gio.bus_own_name_on_connection(bus, "org.kde.StatusNotifierWatcher", Gio.BusNameOwnerFlags.NONE, None, None)
+    return bus
+
+
+def tray(w):
+    app = w.get_application()
+    assert not w.get_visible(), "should start hidden"
+    registered = []
+    bus = fake_desktop_tray(registered)  # appears after the app, as it can at login
+    yield from until(lambda: app.tray.active and registered, "not registered")
+
+    def ask(path, method, args, out):
+        bus.call(registered[0], path, *method.rsplit(".", 1), args, None, Gio.DBusCallFlags.NONE, 3000, None,
+                 lambda b, r: out.append(b.call_finish(r).unpack()))
+    got = []
+    ask("/StatusNotifierItem", "org.freedesktop.DBus.Properties.GetAll",
+        GLib.Variant("(s)", ("org.kde.StatusNotifierItem",)), got)
+    ask("/MenuBar", "com.canonical.dbusmenu.GetLayout", GLib.Variant("(iias)", (0, -1, [])), got)
+    yield from until(lambda: len(got) == 2, "no answer from the icon")
+    props, (_rev, (_id, _p, items)) = got[0][0], got[1]
+    assert props["IconName"] == "io.github.kraken_control" and props["Menu"] == "/MenuBar", props
+    labels = [i[1].get("label") for i in items]
+    assert labels == ["CPU 43°  GPU 38°  Coolant 29°", "Open Kraken Control", None, "Quit"], labels
+    click = lambda item: ask("/MenuBar", "com.canonical.dbusmenu.Event",
+                             GLib.Variant("(isvu)", (item, "clicked", GLib.Variant("i", 0), 0)), got)
+    click(2)
+    yield from until(lambda: w.get_visible() and w.fan_live, "menu did not open the window")
+    w.close()
+    yield from until(lambda: not w.get_visible(), "close did not hide the window")
+    n = len(w.cards["cpu"][1].data)
+    yield 2200
+    assert len(w.cards["cpu"][1].data) > n, "history should continue in the tray"
+    ask("/StatusNotifierItem", "org.kde.StatusNotifierItem.Activate", GLib.Variant("(ii)", (0, 0)), got)
+    yield from until(w.get_visible, "clicking the icon did not open the window")
+    entry = os.path.join(tmp.name, "autostart", "io.github.kraken_control.desktop")
+    w.activate_action("win.autostart", None)
+    with open(entry) as f:
+        assert "Exec=kraken-control --tray" in f.read()
+    assert w.lookup_action("autostart").get_state().unpack() is True
+    w.activate_action("win.autostart", None)
+    assert not os.path.exists(entry)
+    w.preset_drop.set_selected(0)  # saved at once
+    w.bright.set_value(35)  # saved shortly after: quitting must not lose it
+    errors.remove("did not finish")
+    errors.append("Quit did nothing")
+    app.connect("shutdown", lambda *_: errors.remove("Quit did nothing"))
+    click(4)
+    yield 5000
+
+
 def script(app):
-    w = app.props.active_window
+    w = app.window
+    if part == "tray":
+        yield from tray(w)
+        return
     yield from until(lambda: w.outer.get_visible_child_name() == "main", "never connected")
     yield from {"fans": fans, "screens": screens}[part](w)
 
@@ -123,10 +185,12 @@ def start(app):
     step()
 
 
-app = A.App()
+app = A.App(in_tray=part == "tray")
 app.connect_after("activate", start)
 GLib.timeout_add_seconds(25, lambda: (errors.append("timeout"), app.quit()))
 app.run([])
+if part == "tray" and (conf()["active"], conf()["lcd"]["brightness"]) != ("Silent", 35):
+    errors.append("last change lost when quitting")
 if service.poll() is None:
     service.kill()
 service.wait()

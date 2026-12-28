@@ -9,6 +9,7 @@ Fan curves, presets, temperatures and the LCD for an NZXT Kraken 2023 (240) on U
 
 - **Service** (`kraken-control.service`): starts at boot, runs the fan curves and the Kraken screen. The window does not need to be open.
 - **App** (`Kraken Control` in the app menu): temperatures, curves, presets, LCD, and finding out which fan is which.
+- **Tray icon**: closing the window keeps the app in the system tray, with temperatures in its menu. The ⋮ menu has "Open in the tray at login" and "Quit". Quitting the app does not stop the fan service.
 
 ## Hardware
 
@@ -55,7 +56,7 @@ Do not run another fan or Kraken program (CoolerControl, liquidctl) at the same 
 ## Development
 
     python3 -m unittest tests.test_all    # simulated hardware, touches nothing real
-    python3 -m tests.ui_check DIR fans    # drives the window, saves screenshots (also: screens)
+    dbus-run-session python3 -m tests.ui_check DIR fans    # drives the window (also: screens, tray)
     packaging/build-deb.sh
 
 LCD protocol knowledge comes from [liquidctl](https://github.com/liquidctl/liquidctl).

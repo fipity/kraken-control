@@ -9,11 +9,12 @@ gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
 from gi.repository import Adw, Gdk, Gio, GLib, Gtk  # noqa: E402
 
-from . import config as C  # noqa: E402
+from . import autostart, config as C  # noqa: E402
 from .client import Client  # noqa: E402
+from .tray import Tray  # noqa: E402
 from .widgets import CurveEditor, History, LcdPreview  # noqa: E402
 
-APP_ID = "io.github.kraken_control"
+APP_ID = ICON = "io.github.kraken_control"
 ROLE_NAMES = {"unassigned": "Not used", "radiator": "Radiator fan", "case": "Case fan"}
 ROLE_IDS = list(ROLE_NAMES)
 
@@ -57,7 +58,7 @@ class Window(Adw.ApplicationWindow):
     def __init__(self, app):
         super().__init__(application=app, title="Kraken Control", default_width=1060, default_height=720)
         self.client = Client()
-        self.cfg = self.state = None
+        self.cfg = self.state = self.graphed = None
         self.rev = -1
         self.syncing = False  # True while widgets are being filled in by code
         self.save_timer = 0
@@ -66,6 +67,8 @@ class Window(Adw.ApplicationWindow):
         self._build()
         self._poll()
         self.poll_timer = GLib.timeout_add(1000, self._poll)
+        self.connect("map", lambda *_: self.cfg and self.state and self._refresh_live())
+        self.preview.connect("map", lambda *_: self.cfg and self.state and self._refresh_preview())
         self.connect("close-request", self._closing)
 
     # --- layout ----------------------------------------------------------
@@ -82,12 +85,19 @@ class Window(Adw.ApplicationWindow):
         for name, action in (("Save as new preset…", "win.new"), ("Rename…", "win.rename"),
                              ("Reset to default curves", "win.reset"), ("Delete", "win.delete")):
             menu.append(name, action)
+        section = Gio.Menu()
+        section.append("Open in the tray at login", "win.autostart")
+        section.append("Quit", "app.quit")
+        menu.append_section(None, section)
+        login = Gio.SimpleAction.new_stateful("autostart", None, GLib.Variant("b", autostart.enabled()))
+        login.connect("activate", self._toggle_autostart)
+        self.add_action(login)
         for action, fn in (("new", self._new_preset), ("rename", self._rename_preset),
                            ("reset", self._reset_preset), ("delete", self._delete_preset)):
             a = Gio.SimpleAction.new(action, None)
             a.connect("activate", lambda *_a, f=fn: self.cfg and f())
             self.add_action(a)
-        more = Gtk.MenuButton(icon_name="view-more-symbolic", menu_model=menu, tooltip_text="Manage presets")
+        more = Gtk.MenuButton(icon_name="view-more-symbolic", menu_model=menu, tooltip_text="Menu")
         centre.append(more)
         bar.set_title_widget(centre)
         view.add_top_bar(bar)
@@ -263,7 +273,17 @@ class Window(Adw.ApplicationWindow):
         self.client.request(self._got_state, cmd="state")
         return True
 
+    def _tray_text(self, r):
+        if not r["ok"]:
+            return "The fan service isn't running"
+        temps = {s["id"]: s["temp"] for s in r["sensors"]}
+        return "  ".join(f"{name} {degrees(temps.get(sid))}" for sid, name in
+                         (("cpu", "CPU"), ("gpu", "GPU"), ("coolant", "Coolant")))
+
     def _got_state(self, r):
+        tray = self.get_application() and self.get_application().tray
+        if tray:
+            tray.set_status(self._tray_text(r))
         if not r["ok"]:
             self.outer.set_visible_child_name("offline")
             self.offline.set_title("The fan service isn't running" if not r.get("denied") else "No permission")
@@ -309,13 +329,33 @@ class Window(Adw.ApplicationWindow):
             self.rev = -1  # fetch the real settings again
 
     def _closing(self, *_):
-        GLib.source_remove(self.poll_timer)
-        if self.save_timer:  # a change made just before closing still counts
-            GLib.source_remove(self.save_timer)
+        """The close button hides to the tray, or quits if the desktop has no tray."""
+        app = self.get_application()
+        if app.tray and app.tray.active:
             self.set_visible(False)
-            self.client.request(lambda _r: self.destroy(), cmd="set_config", config=self.cfg)
-            return True
-        return False
+        else:
+            app.leave()
+        return True
+
+    def finish(self, done):
+        """Stop, but save a change made just before leaving first."""
+        if not self.poll_timer:
+            return  # already leaving
+        GLib.source_remove(self.poll_timer)
+        self.poll_timer = 0
+        self.set_visible(False)
+        if self.save_timer:
+            GLib.source_remove(self.save_timer)
+            self.client.request(lambda _r: done(), cmd="set_config", config=self.cfg)
+        else:
+            done()
+
+    def _toggle_autostart(self, action, _param):
+        try:
+            autostart.set_enabled(not autostart.enabled())
+        except OSError as e:
+            self.toasts.add_toast(Adw.Toast(title=f"Could not change this: {e.strerror}"))
+        action.set_state(GLib.Variant("b", autostart.enabled()))
 
     # --- filling in widgets ----------------------------------------------
     def _set_strings(self, drop, strings, selected):
@@ -361,6 +401,12 @@ class Window(Adw.ApplicationWindow):
 
     def _refresh_live(self):
         s, temps = self.state, self._temps()
+        for sid, (_value, graph, _note) in self.cards.items():
+            if self.state is not self.graphed:
+                graph.push(temps.get(sid))
+        self.graphed = self.state
+        if not self.get_mapped():
+            return  # in the tray: nothing to draw
         shape = [(c["id"], c["writable"]) for c in s["channels"]], sorted(temps), self.cfg["channels"]
         if repr(shape) != self.fan_shape:
             if self.fan_shape is not None:
@@ -376,10 +422,9 @@ class Window(Adw.ApplicationWindow):
         self.banner.set_visible(bool(text))
         self.banner.set_label(text)
         (self.banner.add_css_class if s["emergency"] else self.banner.remove_css_class)("danger")
-        for sid, (value, graph, note) in self.cards.items():
+        for sid, (value, _graph, note) in self.cards.items():
             t = temps.get(sid)
             value.set_label(degrees(t))
-            graph.push(t)
             asleep = any(x["id"] == sid and x["asleep"] for x in s["sensors"])
             extra = {"cpu": "cpu_die", "gpu": "gpu_hotspot"}.get(sid)
             names = {x["id"]: x["label"] for x in s["sensors"]}
@@ -403,10 +448,14 @@ class Window(Adw.ApplicationWindow):
         ctl = self._control()
         if ctl and ctl["mode"] == "curve":
             self.curve.set_temp(temps.get(ctl["sensor"]))
-        self.preview.show(self.cfg["lcd"], temps)
+        if self.preview.get_mapped():
+            self._refresh_preview()
         st = s["lcd"]
         self.lcd_note.set_label({"ok": "Showing on your Kraken now", "starting": "Connecting to the screen…"}
                                 .get(st["state"], f"The screen isn't responding: {st['detail']}"))
+
+    def _refresh_preview(self):
+        self.preview.show(self.cfg["lcd"], self._temps())
 
     def _rebuild_fans(self):
         self.fan_live, self.temp_labels = {}, {}
@@ -682,8 +731,9 @@ class Window(Adw.ApplicationWindow):
 
 
 class App(Adw.Application):
-    def __init__(self):
+    def __init__(self, in_tray=False):
         super().__init__(application_id=APP_ID)
+        self.in_tray, self.tray, self.window = in_tray, None, None
 
     def do_startup(self):
         Adw.Application.do_startup(self)
@@ -693,12 +743,37 @@ class App(Adw.Application):
         Gtk.StyleContext.add_provider_for_display(Gdk.Display.get_default(), css,
                                                   Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
 
+        leave = Gio.SimpleAction.new("quit", None)
+        leave.connect("activate", lambda *_: self.leave())
+        self.add_action(leave)
+        try:
+            self.tray = Tray(ICON, lambda: self.window and self.window.present(), self.leave)
+        except GLib.Error as e:
+            print(f"No tray icon: {e.message}", file=sys.stderr)
+
     def do_activate(self):
-        (self.props.active_window or Window(self)).present()
+        first = self.window is None
+        if first:
+            self.window = Window(self)
+        if first and self.in_tray:
+            GLib.timeout_add_seconds(20, self._check_tray)
+        else:
+            self.window.present()
+
+    def _check_tray(self):
+        """Started for the tray, but this desktop has none: use the dock instead."""
+        if not (self.tray and self.tray.active) and not self.window.get_visible():
+            self.window.minimize()
+            self.window.present()
+        return False
+
+    def leave(self):
+        self.window.finish(self.quit) if self.window else self.quit()
 
 
 def main():
-    return App().run(sys.argv)
+    in_tray = "--tray" in sys.argv[1:]
+    return App(in_tray).run([a for a in sys.argv if a != "--tray"])
 
 
 if __name__ == "__main__":
